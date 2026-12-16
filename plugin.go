@@ -1,4 +1,4 @@
-package starter
+package tieshou
 
 import (
 	"context"
@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"time"
 
+	"github.com/pandarick916/unic-plugin-tieshou/internal/gateway"
 	"github.com/pandarick916/unic-plugin-tieshou/internal/logic"
 	"github.com/uniclipboard/unic/plugin"
 	"github.com/uniclipboard/unic/plugin/settings"
@@ -17,19 +19,20 @@ import (
 const (
 	ID      = "tieshou.assistant"
 	Version = "0.1.0"
+
+	actionTimeoutMS = 90000
 )
 
 //go:embed settings.schema.json
 var schemaJSON []byte
 
-// Plugin adapts the UniClipboard plugin SDK to our domain logic.
-// It implements plugin.Plugin, plugin.Processor, and plugin.Actor.
+// Plugin adapts the UniClipboard action SDK to the Tieshou AI service.
 type Plugin struct {
 	host   plugin.Host
 	config Config
+	client *gateway.Client
 }
 
-// New returns a fresh Plugin instance.
 func New() *Plugin {
 	return &Plugin{}
 }
@@ -42,40 +45,104 @@ func (*Plugin) Spec() plugin.Spec {
 		ID:             ID,
 		Version:        Version,
 		APIVersion:     1,
-		Capabilities:   []string{plugin.CapProcessor, plugin.CapAction},
+		Capabilities:   []string{plugin.CapAction},
 		SettingsSHA256: hex.EncodeToString(digest[:]),
-		Actions: []plugin.ActionSpec{
-			{
-				ID:          "trim",
-				Title:       "去除首尾空白 / Trim whitespace",
-				Accepts:     []string{"text"},
-				Placements:  []string{plugin.ActionPlacementHistoryItemMenu, plugin.ActionPlacementHistoryToolbar},
-				PostActions: []string{plugin.ActionPostCopy, plugin.ActionPostNotify},
-			},
-			{
-				ID:          "upper",
-				Title:       "转为大写 / Uppercase",
-				Accepts:     []string{"text"},
-				Placements:  []string{plugin.ActionPlacementHistoryItemMenu, plugin.ActionPlacementHistoryToolbar, plugin.ActionPlacementQuickPanel, plugin.ActionPlacementCue},
-				PostActions: []string{plugin.ActionPostCopy, plugin.ActionPostNotify},
-				Cue: &plugin.ActionCueSpec{
-					Origins:  []string{"local_system"},
-					Priority: 100,
-					Match:    &plugin.ActionCueMatch{MinBytes: 1, MaxBytes: 200},
+		Actions:        actionSpecs(),
+	}
+}
+
+func actionSpecs() []plugin.ActionSpec {
+	return []plugin.ActionSpec{
+		{
+			ID:          "translate",
+			Title:       "翻译",
+			Icon:        "globe",
+			Accepts:     []string{"text"},
+			Placements:  []string{plugin.ActionPlacementQuickPanel, plugin.ActionPlacementHistoryItemMenu, plugin.ActionPlacementCue},
+			PostActions: []string{plugin.ActionPostCopy, plugin.ActionPostNotify},
+			TimeoutMS:   actionTimeoutMS,
+			Cue: &plugin.ActionCueSpec{
+				Origins:  []string{"local_system"},
+				Priority: 20,
+				Match: &plugin.ActionCueMatch{
+					Regex:    `(?i)[a-z]{2,}(?:[^a-z0-9]+[a-z]{2,}){3,}`,
+					MinBytes: 20,
+					MaxBytes: 8000,
 				},
 			},
+		},
+		{
+			ID:          "summarize",
+			Title:       "总结",
+			Icon:        "text",
+			Accepts:     []string{"text"},
+			Placements:  []string{plugin.ActionPlacementQuickPanel, plugin.ActionPlacementHistoryItemMenu, plugin.ActionPlacementCue},
+			PostActions: []string{plugin.ActionPostCopy, plugin.ActionPostNotify},
+			TimeoutMS:   actionTimeoutMS,
+			Cue: &plugin.ActionCueSpec{
+				Origins:  []string{"local_system"},
+				Priority: 30,
+				Match: &plugin.ActionCueMatch{
+					MinBytes: 600,
+					MaxBytes: 12000,
+				},
+			},
+		},
+		{
+			ID:          "polish",
+			Title:       "润色",
+			Icon:        "edit",
+			Accepts:     []string{"text"},
+			Placements:  []string{plugin.ActionPlacementQuickPanel, plugin.ActionPlacementHistoryItemMenu},
+			PostActions: []string{plugin.ActionPostCopy, plugin.ActionPostNotify},
+			TimeoutMS:   actionTimeoutMS,
+		},
+		{
+			ID:          "reply",
+			Title:       "写回复",
+			Icon:        "send",
+			Accepts:     []string{"text"},
+			Placements:  []string{plugin.ActionPlacementQuickPanel, plugin.ActionPlacementHistoryItemMenu, plugin.ActionPlacementCue},
+			PostActions: []string{plugin.ActionPostCopy, plugin.ActionPostNotify},
+			TimeoutMS:   actionTimeoutMS,
+			Cue: &plugin.ActionCueSpec{
+				Origins:  []string{"local_system"},
+				Priority: 40,
+				Match: &plugin.ActionCueMatch{
+					Regex:    `(?i)(?:\?|？|请问|麻烦|能不能|可以帮|please|could you|can you|would you)`,
+					MinBytes: 12,
+					MaxBytes: 1200,
+				},
+			},
+		},
+		{
+			ID:          "extract",
+			Title:       "提取要点",
+			Icon:        "tag",
+			Accepts:     []string{"text"},
+			Placements:  []string{plugin.ActionPlacementQuickPanel, plugin.ActionPlacementHistoryItemMenu},
+			PostActions: []string{plugin.ActionPostCopy, plugin.ActionPostNotify},
+			TimeoutMS:   actionTimeoutMS,
 		},
 	}
 }
 
-// Init validates and normalizes configuration against the embedded schema.
-// Init must never perform network requests; start background work in Start.
+func isKnownAction(id string) bool {
+	for _, spec := range actionSpecs() {
+		if spec.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// Init validates config strictly and constructs the HTTP client. Init never
+// performs network I/O; the first action does that.
 func (p *Plugin) Init(_ context.Context, host plugin.Host, cfg plugin.Config) error {
 	doc, err := settings.Parse(schemaJSON)
 	if err != nil {
 		return plugin.ErrInvalidConfig
 	}
-
 	raw := []byte("{}")
 	if cfg != nil {
 		raw, err = json.Marshal(cfg)
@@ -83,77 +150,85 @@ func (p *Plugin) Init(_ context.Context, host plugin.Host, cfg plugin.Config) er
 			return plugin.ErrInvalidConfig
 		}
 	}
-
 	normalized, err := doc.Normalize(raw)
 	if err != nil {
 		return plugin.ErrInvalidConfig
 	}
-
 	var next Config
 	if err := json.Unmarshal(normalized, &next); err != nil {
 		return plugin.ErrInvalidConfig
 	}
-
-	next.Tag = strings.TrimSpace(next.Tag)
-	if next.Tag == "" || len(next.Tag) > 64 {
+	next.GatewayURL = strings.TrimSpace(next.GatewayURL)
+	next.License = strings.TrimSpace(next.License)
+	client, err := gateway.New(next.GatewayURL, next.License, "")
+	if err != nil {
 		return plugin.ErrInvalidConfig
 	}
-
 	p.host = host
 	p.config = next
+	p.client = client
 	return nil
 }
 
-// Start runs after Init succeeds. Start background goroutines here if needed.
 func (*Plugin) Start(context.Context) error { return nil }
 
-// Close must be idempotent and release any resources started in Start.
 func (p *Plugin) Close(context.Context) error {
 	p.host = nil
+	p.client = nil
 	p.config = Config{}
 	return nil
 }
 
-// Process runs automatically on subscribed clipboard events (captured/received).
-// Processors may only mutate metadata (tags, persist, sync, expire) and must
-// finish well within the 200ms default timeout.
-func (p *Plugin) Process(ctx context.Context, c plugin.ProcessContext) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if !p.config.Enabled {
-		return nil
-	}
-	item := c.Item()
-	if item.Type != "text" || item.Text == "" {
-		return nil
-	}
-	if !logic.MatchesKeyword(item.Text, p.config.Keywords) {
-		return nil
-	}
-	if err := c.AddTag(p.config.Tag); err != nil {
-		return err
-	}
-	if p.config.Notify && p.host != nil {
-		// Privacy rule: never include clipboard text in notifications.
-		p.host.Notify(ctx, "Tagged clipboard item as "+p.config.Tag)
-	}
-	return nil
-}
-
-// Run executes a user-triggered Action and produces a new text history item.
-// Every successful invocation must call c.SetText exactly once.
+// Run executes a user-triggered action and commits one new text history item.
+// The source text is only sent to the gateway when the user explicitly runs
+// the action.
 func (p *Plugin) Run(ctx context.Context, c plugin.ActionContext) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if p.client == nil {
+		return plugin.ErrInvalidArgument
+	}
 	item := c.Item()
-	if item.Type != "text" {
+	action := c.Action()
+	if item.Type != "text" || strings.TrimSpace(item.Text) == "" {
 		return plugin.ErrInvalidArgument
 	}
-	out, err := logic.TransformText(c.Action(), item.Text)
+	if !isKnownAction(action) {
+		return plugin.ErrInvalidArgument
+	}
+	if logic.LooksLikeSecret(item.Text) {
+		p.notify("检测到疑似密钥或密码，已停止发送。")
+		return plugin.ErrInvalidArgument
+	}
+	text, err := p.client.Run(ctx, action, item.Text)
 	if err != nil {
-		return plugin.ErrInvalidArgument
+		p.notify(errorMessage(err))
+		return err
 	}
-	return c.SetText(out)
+	return c.SetText(text)
+}
+
+func (p *Plugin) notify(message string) {
+	if p.host == nil || message == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	p.host.Notify(ctx, message)
+}
+
+func errorMessage(err error) string {
+	switch gateway.KindOf(err) {
+	case gateway.KindQuotaExhausted:
+		return "本月免费额度已用完，可在设置里填入激活码。"
+	case gateway.KindRateLimited:
+		return "操作太快了，请稍后再试。"
+	case gateway.KindTextTooLong:
+		return "内容太长，请分段后再试。"
+	case gateway.KindUnauthorized:
+		return "AI 服务鉴权失败，请重试。"
+	default:
+		return "AI 服务暂时不可用，请稍后再试。"
+	}
 }

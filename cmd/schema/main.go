@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 
-	starter "github.com/pandarick916/unic-plugin-tieshou"
+	tieshou "github.com/pandarick916/unic-plugin-tieshou"
 	"github.com/uniclipboard/unic/plugin/settings"
 )
 
@@ -15,7 +15,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: schema <output-path>...")
 		os.Exit(2)
 	}
-	raw, err := settings.Generate[starter.Config]()
+	raw, err := settings.Generate[tieshou.Config]()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

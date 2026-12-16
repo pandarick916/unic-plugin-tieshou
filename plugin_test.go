@@ -1,4 +1,4 @@
-package starter
+package tieshou
 
 import (
 	"bytes"
@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/uniclipboard/unic/plugin"
@@ -41,7 +42,7 @@ func TestSpecMatchesManifest(t *testing.T) {
 			t.Fatalf("spec.toml missing %q", key)
 		}
 		if m[1] != want {
-			t.Fatalf("spec.toml %s = %q, want %q (from Plugin.Spec())", key, m[1], want)
+			t.Fatalf("spec.toml %s = %q, want %q", key, m[1], want)
 		}
 	}
 
@@ -53,6 +54,16 @@ func TestSpecMatchesManifest(t *testing.T) {
 	if hex.EncodeToString(sum[:]) != spec.SettingsSHA256 {
 		t.Fatalf("SettingsSHA256 mismatch")
 	}
+	for _, action := range spec.Actions {
+		if !strings.Contains(manifest, `id = "`+action.ID+`"`) {
+			t.Fatalf("spec.toml missing action %q", action.ID)
+		}
+		if action.Cue != nil && action.Cue.Match != nil && action.Cue.Match.Regex != "" {
+			if _, err := regexp.Compile(action.Cue.Match.Regex); err != nil {
+				t.Fatalf("action %q cue regex: %v", action.ID, err)
+			}
+		}
+	}
 }
 
 func TestInitValidation(t *testing.T) {
@@ -60,19 +71,28 @@ func TestInitValidation(t *testing.T) {
 	if err := p.Init(context.Background(), nil, nil); err != nil {
 		t.Fatalf("Init with nil config failed: %v", err)
 	}
-	if !p.config.Enabled || p.config.Tag != "tieshou:todo" {
-		t.Fatalf("unexpected defaults: %+v", p.config)
+	if p.config.GatewayURL != "http://127.0.0.1:8787" {
+		t.Fatalf("default gateway URL = %q", p.config.GatewayURL)
+	}
+	if p.config.License != "" {
+		t.Fatalf("default license = %q", p.config.License)
 	}
 
-	// Unknown keys must be rejected strictly.
-	err := p.Init(context.Background(), nil, plugin.Config{"unknown_key": true})
-	if !errors.Is(err, plugin.ErrInvalidConfig) {
+	if err := p.Init(context.Background(), nil, plugin.Config{"unknown_key": true}); !errors.Is(err, plugin.ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig for unknown key, got %v", err)
 	}
+	if err := p.Init(context.Background(), nil, plugin.Config{"gateway_url": "ftp://example.com"}); !errors.Is(err, plugin.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for invalid gateway URL, got %v", err)
+	}
 
-	// Empty tag must be rejected.
-	err = p.Init(context.Background(), nil, plugin.Config{"tag": "   "})
-	if !errors.Is(err, plugin.ErrInvalidConfig) {
-		t.Fatalf("expected ErrInvalidConfig for blank tag, got %v", err)
+	p = New()
+	if err := p.Init(context.Background(), nil, plugin.Config{
+		"gateway_url": "https://example.com/api",
+		"license":     "TS-AAAAA-AAAAA-AAAAA-AAAAA",
+	}); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	if p.client == nil {
+		t.Fatalf("client was not created")
 	}
 }

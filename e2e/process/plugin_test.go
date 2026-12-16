@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	starter "github.com/pandarick916/unic-plugin-tieshou"
+	tieshou "github.com/pandarick916/unic-plugin-tieshou"
 	"github.com/uniclipboard/unic/engine"
 	"github.com/uniclipboard/unic/engine/api"
 	"github.com/uniclipboard/unic/plugin"
@@ -23,8 +26,8 @@ import (
 // subprocess. That exercises the full stdin/stdout binary-frame RPC protocol
 // against a real engine.Engine without needing an external unicd daemon.
 func TestMain(m *testing.M) {
-	if os.Getenv("UNIC_STARTER_HELPER") == "1" {
-		if err := plugin.Serve(starter.New()); err != nil {
+	if os.Getenv("UNIC_TIESHOU_HELPER") == "1" {
+		if err := plugin.Serve(tieshou.New()); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -34,8 +37,9 @@ func TestMain(m *testing.M) {
 
 type harness struct {
 	eng           *engine.Engine
-	mu            sync.Mutex
+	stateDir      string
 	notifications []string
+	mu            sync.Mutex
 }
 
 func startHarness(t *testing.T, cfg plugin.Config) *harness {
@@ -57,13 +61,12 @@ func startHarness(t *testing.T, cfg plugin.Config) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stateDir := t.TempDir()
 
-	h := &harness{}
+	h := &harness{stateDir: stateDir}
 	eng, err := engine.New(ctx, engine.Options{
 		DataDir: dir,
-		// The audit service owns an OS-level file lock that Windows does not
-		// release before t.TempDir cleanup. This harness tests the plugin path.
-		Audit: &api.AuditOptions{Disabled: true},
+		Audit:   &api.AuditOptions{Disabled: true},
 		PluginNotify: func(_ api.PluginID, message string) {
 			h.mu.Lock()
 			h.notifications = append(h.notifications, message)
@@ -71,15 +74,15 @@ func startHarness(t *testing.T, cfg plugin.Config) *harness {
 		},
 		Plugins: []api.PluginInstance{
 			{
-				ID:     api.PluginID(starter.ID),
+				ID:     api.PluginID(tieshou.ID),
 				Config: cfg,
-				Events: []string{plugin.EventCaptured, plugin.EventReceived},
 				Process: &api.PluginProcess{
 					Path:   exe,
 					SHA256: hex.EncodeToString(sum[:]),
-					Spec:   starter.New().Spec(),
+					Spec:   tieshou.New().Spec(),
 					Args:   []string{"-test.run=^$"},
-					Env:    []string{"UNIC_STARTER_HELPER=1"},
+					Env:    []string{"UNIC_TIESHOU_HELPER=1"},
+					Dir:    stateDir,
 				},
 			},
 		},
@@ -88,30 +91,55 @@ func startHarness(t *testing.T, cfg plugin.Config) *harness {
 		t.Fatalf("engine.New failed: %v", err)
 	}
 	if err := eng.Start(ctx); err != nil {
-		_ = eng.Stop(ctx)
+		_ = eng.Close(ctx)
 		t.Fatalf("engine.Start failed: %v", err)
 	}
 	t.Cleanup(func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stopCancel()
-		// Close (not just Stop) releases the database and data-directory files;
-		// Windows otherwise keeps handles open until t.TempDir cleanup runs.
 		_ = eng.Close(stopCtx)
 	})
 	h.eng = eng
 	return h
 }
 
+func startFakeGateway(t *testing.T) string {
+	t.Helper()
+	const token = "ts_dev_e2e_token"
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/bootstrap", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"device_token":"` + token + `"}`))
+	})
+	mux.HandleFunc("/v1/action", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			Action string `json:"action"`
+			Text   string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"text": "GATEWAY:" + req.Action + ":" + req.Text,
+		})
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
 func commitText(t *testing.T, ctx context.Context, eng *engine.Engine, reqID api.RequestID, text string) api.HistoryID {
 	t.Helper()
 	handle, err := eng.ImportContent(ctx, api.ContentInput{
-		Representations: []api.RepresentationInput{
-			{
-				MIME:   "text/plain",
-				Size:   int64(len(text)),
-				Reader: strings.NewReader(text),
-			},
-		},
+		Representations: []api.RepresentationInput{{
+			MIME:   "text/plain",
+			Size:   int64(len(text)),
+			Reader: strings.NewReader(text),
+		}},
 	})
 	if err != nil {
 		t.Fatalf("ImportContent: %v", err)
@@ -149,91 +177,93 @@ func readHistoryText(t *testing.T, ctx context.Context, eng *engine.Engine, id a
 	return string(data)
 }
 
-func TestProcessorTagsMatchingTextAndNotifies(t *testing.T) {
-	h := startHarness(t, plugin.Config{
-		"enabled":  true,
-		"tag":      "tieshou:todo",
-		"keywords": []string{"TODO", "FIXME"},
-		"notify":   true,
-	})
-
+func TestPluginListsFiveActionsAndRunsThroughGateway(t *testing.T) {
+	h := startHarness(t, plugin.Config{"gateway_url": startFakeGateway(t)})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-
-	// Matching text should be tagged without mutating the text.
-	matchID := commitText(t, ctx, h.eng, "req-match", "  todo: ship plugin template  ")
-	item, err := h.eng.GetItem(ctx, matchID)
-	if err != nil {
-		t.Fatalf("GetItem: %v", err)
-	}
-	if !slices.Contains(item.Tags, "tieshou:todo") {
-		t.Fatalf("expected tag tieshou:todo, got %v", item.Tags)
-	}
-
-	// Non-matching text should not receive the tag.
-	plainID := commitText(t, ctx, h.eng, "req-plain", "regular clipboard note")
-	item2, err := h.eng.GetItem(ctx, plainID)
-	if err != nil {
-		t.Fatalf("GetItem plain: %v", err)
-	}
-	if slices.Contains(item2.Tags, "tieshou:todo") {
-		t.Fatalf("did not expect tieshou:todo on plain text, got %v", item2.Tags)
-	}
-
-	// Notification should fire without leaking clipboard text.
-	h.mu.Lock()
-	notifs := slices.Clone(h.notifications)
-	h.mu.Unlock()
-	if len(notifs) == 0 {
-		t.Fatalf("expected a notification when notify=true")
-	}
-	for _, n := range notifs {
-		if strings.Contains(n, "ship plugin template") {
-			t.Fatalf("notification leaked clipboard text: %q", n)
-		}
-	}
-}
-
-func TestActionsTransformTextIntoNewHistoryItem(t *testing.T) {
-	h := startHarness(t, nil)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	srcID := commitText(t, ctx, h.eng, "req-action-src", "  hello unic  ")
 
 	actions, err := h.eng.ListActions(ctx)
 	if err != nil {
 		t.Fatalf("ListActions: %v", err)
 	}
-	if len(actions) != 2 {
-		t.Fatalf("expected 2 actions, got %d (%+v)", len(actions), actions)
+	if len(actions) != 5 {
+		t.Fatalf("expected 5 actions, got %d (%+v)", len(actions), actions)
 	}
 
-	trimmed, err := h.eng.RunAction(ctx, api.RunActionRequest{
-		RequestID: "act-trim",
+	srcID := commitText(t, ctx, h.eng, "req-action-src", "hello world")
+	res, err := h.eng.RunAction(ctx, api.RunActionRequest{
+		RequestID: "act-translate",
 		HistoryID: srcID,
-		Key:       starter.ID + "/trim",
+		Key:       tieshou.ID + "/translate",
 	})
 	if err != nil {
-		t.Fatalf("RunAction trim: %v", err)
+		t.Fatalf("RunAction: %v", err)
 	}
-	if trimmed.HistoryID == srcID {
-		t.Fatalf("expected action to create a new history item")
+	if res.HistoryID == srcID {
+		t.Fatalf("expected a new history item")
 	}
-	if got := readHistoryText(t, ctx, h.eng, trimmed.HistoryID); got != "hello unic" {
-		t.Fatalf("trim result = %q, want %q", got, "hello unic")
+	if got := readHistoryText(t, ctx, h.eng, res.HistoryID); got != "GATEWAY:translate:hello world" {
+		t.Fatalf("action result = %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(h.stateDir, "tieshou-state.json")); err != nil {
+		t.Fatalf("device token state file not written: %v", err)
+	}
+}
+
+func TestPluginBlocksLikelySecretsBeforeSending(t *testing.T) {
+	h := startHarness(t, plugin.Config{"gateway_url": startFakeGateway(t)})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srcID := commitText(t, ctx, h.eng, "req-secret-src", "sk-1234567890abcdefghijklmnop")
+	_, err := h.eng.RunAction(ctx, api.RunActionRequest{
+		RequestID: "act-secret",
+		HistoryID: srcID,
+		Key:       tieshou.ID + "/polish",
+	})
+	if err == nil {
+		t.Fatalf("expected action to fail for secret-like text")
+	}
+}
+
+func TestCueActionsMatchExpectedSignals(t *testing.T) {
+	h := startHarness(t, plugin.Config{"gateway_url": startFakeGateway(t)})
+
+	match := func(text string) []api.CueAction {
+		t.Helper()
+		return h.eng.MatchCueActions(api.CueMatchInput{
+			OriginKind: "local_system",
+			ItemType:   "text",
+			Text:       text,
+			SizeBytes:  int64(len(text)),
+		})
 	}
 
-	upper, err := h.eng.RunAction(ctx, api.RunActionRequest{
-		RequestID: "act-upper",
-		HistoryID: trimmed.HistoryID,
-		Key:       starter.ID + "/upper",
-	})
-	if err != nil {
-		t.Fatalf("RunAction upper: %v", err)
+	keys := func(actions []api.CueAction) []string {
+		out := make([]string, 0, len(actions))
+		for _, a := range actions {
+			out = append(out, a.Key)
+		}
+		return out
 	}
-	if got := readHistoryText(t, ctx, h.eng, upper.HistoryID); got != "HELLO UNIC" {
-		t.Fatalf("upper result = %q, want %q", got, "HELLO UNIC")
+
+	english := match("This is a normal English sentence with several words.")
+	if !slices.Contains(keys(english), tieshou.ID+"/translate") {
+		t.Fatalf("translate cue missing for English text: %v", keys(english))
+	}
+
+	long := strings.Repeat("这是需要总结的长文本。", 80)
+	summarize := match(long)
+	if !slices.Contains(keys(summarize), tieshou.ID+"/summarize") {
+		t.Fatalf("summarize cue missing for long text: %v", keys(summarize))
+	}
+
+	question := match("Could you please check this order for me?")
+	replyKeys := keys(question)
+	if !slices.Contains(replyKeys, tieshou.ID+"/reply") {
+		t.Fatalf("reply cue missing for question: %v", replyKeys)
+	}
+	if len(replyKeys) < 2 || replyKeys[0] != tieshou.ID+"/reply" {
+		t.Fatalf("reply cue should sort first: %v", replyKeys)
 	}
 }

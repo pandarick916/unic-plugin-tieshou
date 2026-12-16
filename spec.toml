@@ -1,39 +1,69 @@
 manifest_version = 1
 id = "tieshou.assistant"
 version = "0.1.0"
-icon = "tag"
+icon = "chat"
 api_version = 1
 kind = "go"
 module = "github.com/pandarick916/unic-plugin-tieshou"
 package = "./cmd/unic-plugin-tieshou"
-capabilities = ["processor", "action"]
-events = ["clipboard.captured", "clipboard.received"]
+capabilities = ["action"]
 settings_schema = "settings.schema.json"
-settings_sha256 = "c513abd8a40e3deb3d90c2971c378f8c7a2857c3f3d0cc7f334b179b1d5c1ee8"
+settings_sha256 = "89df83cf7ace5524e20e9f5620d15d24f96fad756d24976129c28c26f7a66353"
 name = "贴手"
-summary = "Tag keyword-matching text and provide Trim / Uppercase text actions."
+summary = "复制后一键翻译、总结、润色、写回复、提取要点。"
 
-[i18n.zh-CN]
-name = "贴手"
-summary = "自动为包含关键词的文本打标签，并提供去除空白与转大写动作。"
+[i18n.en]
+name = "Tieshou"
+summary = "One-click translate, summarize, polish, reply, and extract from anything you copy."
 
 [[actions]]
-id = "trim"
-title = "去除首尾空白 / Trim whitespace"
+id = "translate"
+title = "翻译"
+icon = "globe"
 accepts = ["text"]
-placements = ["history.item_menu", "history.toolbar"]
+placements = ["quick_panel", "history.item_menu", "cue"]
 post_actions = ["copy", "notify"]
+timeout_ms = 90000
+cue = { origins = ["local_system"], priority = 20, match = { regex = '(?i)[a-z]{2,}(?:[^a-z0-9]+[a-z]{2,}){3,}', min_bytes = 20, max_bytes = 8000 } }
 
 [[actions]]
-id = "upper"
-title = "转为大写 / Uppercase"
+id = "summarize"
+title = "总结"
+icon = "text"
 accepts = ["text"]
-placements = ["history.item_menu", "history.toolbar", "quick_panel", "cue"]
+placements = ["quick_panel", "history.item_menu", "cue"]
 post_actions = ["copy", "notify"]
-cue = { origins = ["local_system"], priority = 100, match = { min_bytes = 1, max_bytes = 200 } }
+timeout_ms = 90000
+cue = { origins = ["local_system"], priority = 30, match = { min_bytes = 600, max_bytes = 12000 } }
+
+[[actions]]
+id = "polish"
+title = "润色"
+icon = "edit"
+accepts = ["text"]
+placements = ["quick_panel", "history.item_menu"]
+post_actions = ["copy", "notify"]
+timeout_ms = 90000
+
+[[actions]]
+id = "reply"
+title = "写回复"
+icon = "send"
+accepts = ["text"]
+placements = ["quick_panel", "history.item_menu", "cue"]
+post_actions = ["copy", "notify"]
+timeout_ms = 90000
+cue = { origins = ["local_system"], priority = 40, match = { regex = '(?i)(?:\?|？|请问|麻烦|能不能|可以帮|please|could you|can you|would you)', min_bytes = 12, max_bytes = 1200 } }
+
+[[actions]]
+id = "extract"
+title = "提取要点"
+icon = "tag"
+accepts = ["text"]
+placements = ["quick_panel", "history.item_menu"]
+post_actions = ["copy", "notify"]
+timeout_ms = 90000
 
 [config]
-enabled = true
-tag = "tieshou:todo"
-keywords = ["TODO", "FIXME"]
-notify = false
+gateway_url = "http://127.0.0.1:8787"
+license = ""
