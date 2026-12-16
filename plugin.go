@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strings"
-	"time"
 
 	"github.com/pandarick916/unic-plugin-tieshou/internal/gateway"
 	"github.com/pandarick916/unic-plugin-tieshou/internal/logic"
@@ -198,23 +197,23 @@ func (p *Plugin) Run(ctx context.Context, c plugin.ActionContext) error {
 		return plugin.ErrInvalidArgument
 	}
 	if logic.LooksLikeSecret(item.Text) {
-		p.notify("检测到疑似密钥或密码，已停止发送。")
+		p.notify(ctx, "检测到疑似密钥或密码，已停止发送。")
 		return plugin.ErrInvalidArgument
 	}
 	text, err := p.client.Run(ctx, action, item.Text)
 	if err != nil {
-		p.notify(errorMessage(err))
+		p.notify(ctx, errorMessage(err))
 		return err
 	}
 	return c.SetText(text)
 }
 
-func (p *Plugin) notify(message string) {
+// notify must use the callback context: the SDK forwards notifications only
+// while the current callback is active, using a value carried by ctx.
+func (p *Plugin) notify(ctx context.Context, message string) {
 	if p.host == nil || message == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
 	p.host.Notify(ctx, message)
 }
 

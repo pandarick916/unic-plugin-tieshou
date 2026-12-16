@@ -226,6 +226,45 @@ func TestPluginBlocksLikelySecretsBeforeSending(t *testing.T) {
 	}
 }
 
+func TestPluginNotifiesHostOnGatewayFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/bootstrap":
+			_, _ = w.Write([]byte(`{"device_token":"ts_dev_e2e_error"}`))
+		case "/v1/action":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	h := startHarness(t, plugin.Config{"gateway_url": server.URL})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srcID := commitText(t, ctx, h.eng, "req-error-src", "hello world")
+	if _, err := h.eng.RunAction(ctx, api.RunActionRequest{
+		RequestID: "act-error",
+		HistoryID: srcID,
+		Key:       tieshou.ID + "/polish",
+	}); err == nil {
+		t.Fatalf("expected action to fail while the gateway is unavailable")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		found := slices.Contains(h.notifications, "AI 服务暂时不可用，请稍后再试。")
+		h.mu.Unlock()
+		if found {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("host notification was not forwarded: %v", h.notifications)
+}
+
 func TestCueActionsMatchExpectedSignals(t *testing.T) {
 	h := startHarness(t, plugin.Config{"gateway_url": startFakeGateway(t)})
 
