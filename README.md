@@ -63,6 +63,8 @@ cue_allow_local_copy = true
 官方宿主在本次验证的 commit 上，**Cue 触发路径不执行 `PostActions: copy`**：结果进了历史，但剪贴板仍是原文。Quick Panel / 历史动作路径则正常。
 为此需要宿主补丁 `../patches/0001-cue-apply-post-action.patch`（补丁尚未提交上游）。没有该补丁时，Cue 仍会显示、点击后会生成历史结果，但需要用户去历史里找结果。
 
+成功/失败提示也需要宿主把插件的 `Host.Notify` 接到桌面通知。官方当前 commit 尚未接；带 `patches/0002-plugin-notify.patch` 的宿主构建已经接通（服务发事件、桌面通知服务展示）。插件侧同时修正了 `Host.Notify` 的调用上下文（commit `28d369c`），否则 SDK 会丢弃通知。
+
 ## 开发
 
 ```sh
@@ -76,7 +78,7 @@ go build ./cmd/unic-plugin-tieshou
 ## 已知缺口
 
 - 真实 LLM 还没接（当前 Cue/动作联调用的是本地 mock provider）。
-- 成功/失败通知在真实宿主中未能显示（宿主 Engine 未接 `PluginNotify`；插件已调用 `Host.Notify`）。
+- 成功/失败通知只有在带宿主通知补丁的构建里才会显示；官方当前 commit 尚未接 `PluginNotify`。插件已修复 `Host.Notify` 的上下文传递，并在 E2E 测试中验证失败提示能到达宿主。
 - 尚未发布预编译 6 平台产物与插件市场条目；目前需 `--build`。
 - Cue 中多动作时的布局/截图需在真实用户环境再看一次。
 - 公网网关、服务器、域名等待部署资源。
